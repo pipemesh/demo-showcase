@@ -75,9 +75,12 @@ pipeline:
         grep -q "demo application" "$DIST/bundle.txt"
 
     # Staging per region: each lane stages only what ITS test lane passed,
-    # then smoke-tests the region's greeting. A bundle missing a region's
-    # greeting fails that lane's staging and stops there; the other lane
-    # ships on. The next good revision supersedes the failed one.
+    # then validates it. While smoke and latency run the lane is
+    # "validating": it takes no newer revision and production waits. A
+    # bundle missing a region's greeting is "validation failed" there and
+    # goes no further; the other lane ships on, and the next good revision
+    # supersedes the failed one. A commit that changes only checks/ runs
+    # the checks again without deploying.
     deploy_staging:
       job_type: deploy
       runner: showcase
@@ -91,32 +94,28 @@ pipeline:
         - regional_test[region=${{ matrix.region }}]
       consumes:
         DIST: bundle/dist
-      # An image report: the smoke probes' response times as an SVG chart,
-      # drawn before the verdict, so the failing lane shows its red one.
-      reports:
-        smoke:
-          path: smoke.svg
-          title: "Smoke (${{ matrix.region }})"
-          expire: 1d
       script: |
-        r=${{ matrix.region }}
-        echo "deploying to staging-$r:"
+        echo "deploying to staging-${{ matrix.region }}:"
         cat "$DIST/bundle.txt"
-        echo "smoke: staging-$r answers"
-        ok=1; greeting=$(sed -n "s/^greeting\[$r\]: //p" "$DIST/bundle.txt"); [ -n "$greeting" ] || ok=
-        color=$([ -n "$ok" ] && echo '#1a7f37' || echo '#cf222e')
-        bars= i=0
-        for d in $(echo "$CI_COMMIT_SHA" | cut -c1-8 | fold -w1); do
-          ms=$(( 20 + $(printf '%d' "0x$d") * 4 )); x=$((40 + i * 44))
-          if [ -n "$ok" ]; then bars="$bars<rect x=\"$x\" y=\"$((150 - ms))\" width=\"30\" height=\"$ms\" fill=\"$color\"/><text x=\"$((x + 15))\" y=\"166\" text-anchor=\"middle\">$ms</text>"
-          else bars="$bars<text x=\"$((x + 15))\" y=\"150\" text-anchor=\"middle\" font-size=\"16\" fill=\"$color\">×</text>"; fi
-          i=$((i + 1))
-        done
-        label=$([ -n "$ok" ] && echo "staging-$r answers: $greeting" || echo "staging-$r: no greeting, smoke failed")
-        printf '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" font-family="system-ui,sans-serif" font-size="11"><rect width="400" height="200" fill="#fff"/><text x="20" y="22" font-size="14" fill="%s">%s</text><text x="20" y="190" fill="#666">8 probes, response time in ms</text>%s</svg>\n' \
-          "$color" "$label" "$bars" > smoke.svg
-        [ -n "$ok" ] || { echo "staging-$r: no greeting in the bundle"; exit 1; }
-        echo "staging-$r healthy"
+      validations:
+        smoke:
+          runner: showcase
+          consumes:
+            DIST: bundle/dist
+          checkout:
+            - checks/smoke.sh
+          script: bash checks/smoke.sh ${{ matrix.region }} "$DIST/bundle.txt"
+        # An image report: the probes' response times as an SVG chart.
+        latency:
+          runner: showcase
+          checkout:
+            - checks/latency.sh
+          reports:
+            latency:
+              path: latency.svg
+              title: "Latency (${{ matrix.region }})"
+              expire: 1d
+          script: bash checks/latency.sh ${{ matrix.region }}
 
     # Lane-to-lane promotion (each region deploys only what ITS lane
     # staged) + a local typed component invoked via setup:/with: — note
